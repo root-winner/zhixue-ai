@@ -1,4 +1,4 @@
-# 在 GitHub 云端构建并推送到华为云 SWR（避开本机网络）
+# 在 GitHub 云端构建并推送到华为云 SWR，同时导出 tar 挂到 GitHub Release（浏览器可下）
 name: Build and Push to Huawei SWR
 
 on:
@@ -12,6 +12,11 @@ on:
         description: "SWR docker login password (temp or long-term login key)"
         required: false
         type: string
+      publish_release:
+        description: "Export zhixue-backend.tar and attach to GitHub Release"
+        required: false
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -25,6 +30,12 @@ on:
 
 env:
   SWR_REGISTRY: swr.cn-north-4.myhuaweicloud.com
+  BACKEND_IMAGE: swr.cn-north-4.myhuaweicloud.com/zhixue-ai/backend
+  FRONTEND_IMAGE: swr.cn-north-4.myhuaweicloud.com/zhixue-ai/frontend
+  RELEASE_TAG: image-latest
+
+permissions:
+  contents: write
 
 jobs:
   build-push-backend:
@@ -49,10 +60,53 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: |
-            ${{ env.SWR_REGISTRY }}/zhixue-ai/backend:latest
-            ${{ env.SWR_REGISTRY }}/zhixue-ai/backend:${{ github.sha }}
+            ${{ env.BACKEND_IMAGE }}:latest
+            ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
+
+      # push 后回拉再 save，避免 buildx 同时 push+load 不兼容
+      - name: Export zhixue-backend.tar
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        run: |
+          docker pull "${{ env.BACKEND_IMAGE }}:latest"
+          docker save "${{ env.BACKEND_IMAGE }}:latest" -o zhixue-backend.tar
+          ls -lh zhixue-backend.tar
+
+      - name: Upload backend tar artifact
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhixue-backend-tar
+          path: zhixue-backend.tar
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release (browser download)
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: 智学AI 镜像包 (backend)
+          body: |
+            ## 浏览器下载
+
+            - 文件：`zhixue-backend.tar`
+            - 对应镜像：`${{ env.BACKEND_IMAGE }}:latest`
+            - 构建提交：`${{ github.sha }}`
+            - 同时已推送到华为云 SWR（华北-北京四）
+
+            ### 本地导入
+            ```bash
+            docker load -i zhixue-backend.tar
+            docker tag ${{ env.BACKEND_IMAGE }}:latest zhixue-ai/backend:latest
+            ```
+
+            ### 稳定下载链接
+            https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/zhixue-backend.tar
+          files: zhixue-backend.tar
+          fail_on_unmatched_files: true
+          make_latest: true
 
   build-push-frontend:
     runs-on: ubuntu-latest
@@ -76,7 +130,7 @@ jobs:
           file: ./frontend/Dockerfile
           push: true
           tags: |
-            ${{ env.SWR_REGISTRY }}/zhixue-ai/frontend:latest
-            ${{ env.SWR_REGISTRY }}/zhixue-ai/frontend:${{ github.sha }}
+            ${{ env.FRONTEND_IMAGE }}:latest
+            ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend

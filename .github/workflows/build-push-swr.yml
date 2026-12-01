@@ -1,4 +1,4 @@
-# 在 GitHub 云端构建并推送到华为云 SWR，同时导出 tar 挂到 GitHub Release（浏览器可下）
+# 全程在 GitHub Actions 线上完成：构建镜像 → 导出 tar 挂 Release（浏览器可下）→ 再推 SWR
 name: Build and Push to Huawei SWR
 
 on:
@@ -14,6 +14,11 @@ on:
         type: string
       publish_release:
         description: "Export zhixue-backend.tar and attach to GitHub Release"
+        required: false
+        type: boolean
+        default: true
+      push_swr:
+        description: "Also docker push images to Huawei SWR"
         required: false
         type: boolean
         default: true
@@ -46,30 +51,24 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to Huawei SWR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.SWR_REGISTRY }}
-          username: ${{ inputs.swr_username || secrets.SWR_USERNAME }}
-          password: ${{ inputs.swr_password || secrets.SWR_PASSWORD }}
-
-      - name: Build and push backend
+      # 先在 runner 本地 load，不依赖 SWR；Release 下载链路与推仓解耦
+      - name: Build backend (load into runner Docker)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          push: false
+          load: true
           tags: |
             ${{ env.BACKEND_IMAGE }}:latest
             ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+            zhixue-ai/backend:latest
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
 
-      # push 后回拉再 save，避免 buildx 同时 push+load 不兼容
       - name: Export zhixue-backend.tar
         if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
         run: |
-          docker pull "${{ env.BACKEND_IMAGE }}:latest"
           docker save "${{ env.BACKEND_IMAGE }}:latest" -o zhixue-backend.tar
           ls -lh zhixue-backend.tar
 
@@ -94,12 +93,11 @@ jobs:
             - 文件：`zhixue-backend.tar`
             - 对应镜像：`${{ env.BACKEND_IMAGE }}:latest`
             - 构建提交：`${{ github.sha }}`
-            - 同时已推送到华为云 SWR（华北-北京四）
+            - 由 GitHub Actions 线上构建导出（非本地打包）
 
             ### 本地导入
             ```bash
             docker load -i zhixue-backend.tar
-            docker tag ${{ env.BACKEND_IMAGE }}:latest zhixue-ai/backend:latest
             ```
 
             ### 稳定下载链接
@@ -107,6 +105,24 @@ jobs:
           files: zhixue-backend.tar
           fail_on_unmatched_files: true
           make_latest: true
+
+      # SWR 鉴权失败不阻断 Release（浏览器下载链接优先）
+      - name: Login to Huawei SWR
+        if: ${{ github.event_name == 'push' || inputs.push_swr != false }}
+        continue-on-error: true
+        id: swr_login
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.SWR_REGISTRY }}
+          username: ${{ inputs.swr_username || secrets.SWR_USERNAME }}
+          password: ${{ inputs.swr_password || secrets.SWR_PASSWORD }}
+
+      - name: Push backend to SWR
+        if: ${{ (github.event_name == 'push' || inputs.push_swr != false) && steps.swr_login.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          docker push "${{ env.BACKEND_IMAGE }}:latest"
+          docker push "${{ env.BACKEND_IMAGE }}:${{ github.sha }}"
 
   build-push-frontend:
     runs-on: ubuntu-latest
@@ -117,6 +133,9 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Login to Huawei SWR
+        if: ${{ github.event_name == 'push' || inputs.push_swr != false }}
+        continue-on-error: true
+        id: swr_login
         uses: docker/login-action@v3
         with:
           registry: ${{ env.SWR_REGISTRY }}
@@ -124,6 +143,8 @@ jobs:
           password: ${{ inputs.swr_password || secrets.SWR_PASSWORD }}
 
       - name: Build and push frontend
+        if: ${{ (github.event_name == 'push' || inputs.push_swr != false) && steps.swr_login.outcome == 'success' }}
+        continue-on-error: true
         uses: docker/build-push-action@v6
         with:
           context: .
